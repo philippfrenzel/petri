@@ -274,6 +274,54 @@ async fn every_session_update_is_recorded_as_the_acp_envelope() {
     );
 }
 
+/// The model the session runs, as `session/new` reported it, is recorded
+/// once before the turn: the agent, the current model id and the `model`
+/// and `thought_level` options with the name of their current value, and
+/// none of the lists to choose from. An agent that names no model (the test
+/// above) records no such envelope.
+#[tokio::test]
+async fn the_session_model_is_recorded_as_the_first_acp_envelope() {
+    let dir = RunDir::new("acp-model");
+    let agent = scripted_agent(&dir);
+    let graph = with_env(agent_graph(&agent), &[
+        ("ACP_MODE", "tools"),
+        ("ACP_MODEL", "scripted-1"),
+    ]);
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    let envelopes = envelopes(&report);
+    let first = envelopes.first().expect("envelopes");
+    assert_eq!(subject(first), "session/new");
+    assert_eq!(
+        first["event"]["result"],
+        json!({
+            "agentInfo": { "name": "scripted-agent", "version": "1.0" },
+            "models": { "currentModelId": "scripted-1[high]" },
+            "configOptions": [
+                { "id": "model", "name": "Model", "category": "model",
+                  "currentValue": "scripted-1", "currentName": "Scripted scripted-1" },
+                { "id": "effort", "name": "Effort", "category": "thought_level",
+                  "currentValue": "high", "currentName": "High" },
+            ],
+        })
+    );
+    let backend = backend_event(first).expect("the envelope shape a backend event has");
+    assert_eq!(backend.session.as_deref(), Some("sess-1"));
+    assert_eq!(backend.stream_seq, Some(1));
+    assert_eq!(
+        envelopes
+            .iter()
+            .filter(|e| subject(e) == "session/new")
+            .count(),
+        1
+    );
+}
+
 /// An agent that refuses `session/new` with `auth_required` is
 /// authenticated with the API-key method it advertised (its key already in
 /// its environment from the run's secrets), and the session opens on the

@@ -23,6 +23,11 @@
 #   ACP_ENV_RECORD          the agent's values of ACP_ENV_RECORD_KEYS, as JSON
 #   ACP_SESSION_NEW_PARAMS  the `session/new` params, as JSON
 #   ACP_WRITE_PATH          the file the edit tool writes (default hello.txt)
+#
+# `ACP_MODEL`, when set, is the model the session reports: `initialize`
+# names the agent and `session/new` answers with `models.currentModelId`
+# and the `model` and `thought_level` configuration options, as Codex and
+# Antigravity do.
 import json
 import os
 import sys
@@ -178,6 +183,8 @@ for line in sys.stdin:
     method = message.get("method")
     if method == "initialize":
         result = {"protocolVersion": 1, "agentCapabilities": {}}
+        if os.environ.get("ACP_MODEL"):
+            result["agentInfo"] = {"name": "scripted-agent", "version": "1.0"}
         if mode == "auth":
             result["authMethods"] = [
                 {"id": "login", "name": "Log in"},
@@ -209,7 +216,24 @@ for line in sys.stdin:
                 "error": {"code": -32000, "message": "Authentication required"},
             })
             continue
-        respond(message, {"sessionId": session_id})
+        result = {"sessionId": session_id}
+        model = os.environ.get("ACP_MODEL")
+        if model:
+            result["models"] = {
+                "currentModelId": model + "[high]",
+                "availableModels": [{"modelId": model + "[high]", "name": model}],
+            }
+            result["configOptions"] = [
+                {"id": "model", "name": "Model", "category": "model", "type": "select",
+                 "currentValue": model,
+                 "options": [{"value": model, "name": "Scripted " + model},
+                             {"value": "other", "name": "Other"}]},
+                {"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+                 "currentValue": "high", "options": [{"value": "high", "name": "High"}]},
+                {"id": "mode", "name": "Mode", "category": "mode", "type": "select",
+                 "currentValue": "agent", "options": []},
+            ]
+        respond(message, result)
     elif method == "session/prompt":
         if mode == "tools":
             tools_turn(message)

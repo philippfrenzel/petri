@@ -17,7 +17,11 @@
 //! attempt, scope, event }` with `event` carrying `session_id`, `seq`, the
 //! `tool_call_id` when the update names one, and the update itself. A
 //! permission request and the answer Petri gave it are recorded the same
-//! way.
+//! way. When `session/new` names the model the session runs (its
+//! `models.currentModelId`, or a configuration option of category `model`),
+//! that is recorded once too, as `{ method: "session/new", result }` with
+//! the agent's `agentInfo` and the current model and thought level, so a
+//! run says which model each stage ran.
 //!
 //! Tool hooks map onto the two tool boundaries ACP offers. A
 //! `pre_tool_use` hook runs at `session/request_permission`: a block answers
@@ -695,6 +699,12 @@ impl Client {
             .and_then(Value::as_str)
             .ok_or_else(|| AcpError::Protocol("`session/new` returned no sessionId".into()))?;
         self.session_id = Some(session.to_string());
+        if let Some(model) = session_model(&initialized, &result) {
+            let mut event = serde_json::Map::new();
+            event.insert("method".into(), json!("session/new"));
+            event.insert("result".into(), model);
+            self.record(None, event).await;
+        }
         Ok(())
     }
 
@@ -870,6 +880,68 @@ fn rejected(method: &str, error: &Value) -> AcpError {
 /// The API-key authentication method among those the agent advertised: the
 /// first marked `_meta.api-key` (Gemini CLI marks `gemini-api-key` so), else
 /// the first whose id says so.
+/// What `session/new` says about the model the session runs, for the run's
+/// record: the agent's `agentInfo` from `initialize`, the session's current
+/// model (`models.currentModelId`) and its `model` and `thought_level`
+/// configuration options with their current values. The lists of models
+/// and values to choose from are left out: they are long and say nothing
+/// about this run. `None` when the agent reports no model at all, so an
+/// agent that says nothing about it records nothing.
+fn session_model(initialized: &Value, session: &Value) -> Option<Value> {
+    let current = session
+        .pointer("/models/currentModelId")
+        .filter(|id| id.is_string());
+    let options: Vec<Value> = session
+        .get("configOptions")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|option| {
+            matches!(
+                option.get("category").and_then(Value::as_str),
+                Some("model" | "thought_level")
+            )
+        })
+        .map(|option| {
+            let mut kept = serde_json::Map::new();
+            for key in ["id", "name", "category", "currentValue"] {
+                if let Some(value) = option.get(key) {
+                    kept.insert(key.into(), value.clone());
+                }
+            }
+            // The name of the current value, which says more than an alias
+            // such as `default` does.
+            let chosen = option.get("currentValue");
+            if let Some(name) = option
+                .get("options")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .find(|choice| choice.get("value") == chosen)
+                .and_then(|choice| choice.get("name"))
+            {
+                kept.insert("currentName".into(), name.clone());
+            }
+            Value::Object(kept)
+        })
+        .collect();
+    let has_model = options.iter().any(|option| option["category"] == "model");
+    if current.is_none() && !has_model {
+        return None;
+    }
+    let mut result = serde_json::Map::new();
+    if let Some(info) = initialized.get("agentInfo") {
+        result.insert("agentInfo".into(), info.clone());
+    }
+    if let Some(current) = current {
+        result.insert("models".into(), json!({ "currentModelId": current }));
+    }
+    if !options.is_empty() {
+        result.insert("configOptions".into(), Value::Array(options));
+    }
+    Some(Value::Object(result))
+}
+
 fn api_key_method(methods: &[Value]) -> Option<String> {
     let id_of = |method: &Value| method.get("id").and_then(Value::as_str).map(str::to_owned);
     methods
