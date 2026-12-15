@@ -106,6 +106,10 @@ impl AgentError {
         }
     }
 }
+/// The failure class of an ACP stage whose agent cannot run the session on
+/// the node's `acp.model`.
+pub(crate) const ACP_MODEL_UNAVAILABLE_CLASS: &str = "acp_model_unavailable";
+
 impl From<AcpError> for AgentError {
     /// A turn that fails after the agent started asks for a retry. Fabro's
     /// ACP backend turns every such failure (the process exits before the
@@ -119,6 +123,11 @@ impl From<AcpError> for AgentError {
     fn from(error: AcpError) -> Self {
         match error {
             AcpError::Cancelled => Self::Cancelled,
+            // Another attempt meets the same agent offering the same models:
+            // a configuration error, not a reason to retry.
+            unavailable @ AcpError::ModelUnavailable(_) => {
+                Self::failed(ACP_MODEL_UNAVAILABLE_CLASS, unavailable.to_string())
+            }
             AcpError::StopReason(reason) => Self::failed(
                 RETRY_REQUESTED_CLASS,
                 format!("the agent stopped with `{reason}`"),
@@ -157,7 +166,7 @@ impl Session {
                     || config.provider.is_some()
                     || config.reasoning_effort.is_some()
                 {
-                    tracing::warn!(node = %config.node, "the ACP command owns model selection; model, provider and reasoning_effort are observer metadata");
+                    tracing::warn!(node = %config.node, "the ACP command owns model selection; model, provider and reasoning_effort are observer metadata (acp.model pins the session's model)");
                 }
                 // The agent's environment: the workflow's secrets and the
                 // command's own `env`, references resolved. Nothing else of
@@ -203,7 +212,10 @@ impl Session {
                     );
                     client.with_hooks(Arc::new(hooks)).await;
                 }
-                if let Err(error) = client.open_session(ctx.env.workspace_path()).await {
+                if let Err(error) = client
+                    .open_session(ctx.env.workspace_path(), config.acp_model())
+                    .await
+                {
                     client.terminate(ctx.env.grace()).await;
                     return Err(error.into());
                 }

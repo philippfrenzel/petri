@@ -27,7 +27,15 @@
 # `ACP_MODEL`, when set, is the model the session reports: `initialize`
 # names the agent and `session/new` answers with `models.currentModelId`
 # and the `model` and `thought_level` configuration options, as Codex and
-# Antigravity do.
+# Antigravity do. The `model` option offers `ACP_MODEL` and `other`
+# ("Other"); `session/set_config_option` switches it and answers with the
+# options again. With `ACP_MODEL_LEGACY` set, `session/new` answers with the
+# older model API alone (`models`, offering `ACP_MODEL[high]` and
+# `other[high]`), switched by `session/set_model`. With `ACP_MODEL_REFUSE`
+# set, either switch is refused; so is a model the agent does not offer.
+# `ACP_MODEL_ALIAS=name=value` resolves `name` to the offered `value`, as
+# Claude Code's adapter resolves a full model id onto an alias row. `ACP_SET_MODEL_RECORD` records the method
+# and params of the switch, as JSON.
 import json
 import os
 import sys
@@ -170,6 +178,20 @@ def tools_turn(message):
     })
 
 
+def config_options(current):
+    model = os.environ.get("ACP_MODEL")
+    return [
+        {"id": "model", "name": "Model", "category": "model", "type": "select",
+         "currentValue": current,
+         "options": [{"value": model, "name": "Scripted " + model},
+                     {"value": "other", "name": "Other"}]},
+        {"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+         "currentValue": "high", "options": [{"value": "high", "name": "High"}]},
+        {"id": "mode", "name": "Mode", "category": "mode", "type": "select",
+         "currentValue": "agent", "options": []},
+    ]
+
+
 def plain_turn(message):
     for text in ["hello ", "from acp"]:
         text_chunk("agent_message_chunk", text)
@@ -223,17 +245,33 @@ for line in sys.stdin:
                 "currentModelId": model + "[high]",
                 "availableModels": [{"modelId": model + "[high]", "name": model}],
             }
-            result["configOptions"] = [
-                {"id": "model", "name": "Model", "category": "model", "type": "select",
-                 "currentValue": model,
-                 "options": [{"value": model, "name": "Scripted " + model},
-                             {"value": "other", "name": "Other"}]},
-                {"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
-                 "currentValue": "high", "options": [{"value": "high", "name": "High"}]},
-                {"id": "mode", "name": "Mode", "category": "mode", "type": "select",
-                 "currentValue": "agent", "options": []},
-            ]
+            if os.environ.get("ACP_MODEL_LEGACY"):
+                result["models"]["availableModels"].append(
+                    {"modelId": "other[high]", "name": "Other"})
+            else:
+                result["configOptions"] = config_options(model)
         respond(message, result)
+    elif method in ("session/set_config_option", "session/set_model"):
+        record("ACP_SET_MODEL_RECORD", json.dumps(
+            {"method": method, "params": message.get("params", {})}, separators=(",", ":")))
+        params = message.get("params", {})
+        offered = [model + "[high]", "other[high]"] if method == "session/set_model" else [model, "other"]
+        requested = params.get("modelId") if method == "session/set_model" else params.get("value")
+        alias, _, target = os.environ.get("ACP_MODEL_ALIAS", "").partition("=")
+        if alias and requested == alias:
+            requested = target
+        if os.environ.get("ACP_MODEL_REFUSE") or requested not in offered:
+            send({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "error": {"code": -32602, "message": "Invalid value for config option model: "
+                          + str(requested)},
+            })
+            continue
+        if method == "session/set_model":
+            respond(message, {})
+        else:
+            respond(message, {"configOptions": config_options(requested)})
     elif method == "session/prompt":
         if mode == "tools":
             tools_turn(message)
