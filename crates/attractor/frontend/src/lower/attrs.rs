@@ -103,6 +103,7 @@ pub(super) const GRAPH: &[&str] = &[
     "selection",
     "acp.command",
     "acp.config",
+    "acp.model",
     "stall_timeout",
     "loop_restart_signature_limit",
 ];
@@ -147,6 +148,7 @@ pub(super) const NODE: &[&str] = &[
     "reasoning_effort",
     "acp.command",
     "acp.config",
+    "acp.model",
     "selection",
     "class",
     "question_type",

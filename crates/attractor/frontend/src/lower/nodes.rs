@@ -412,14 +412,17 @@ impl Ctx<'_> {
                 Value::from(retries.min(i64::try_from(MAX_OUTPUT_RETRIES).unwrap_or(i64::MAX))),
             );
         }
-        let sets_acp = node.attrs.contains("acp.command") || node.attrs.contains("acp.config");
+        let sets_acp = node.attrs.contains("acp.command")
+            || node.attrs.contains("acp.config")
+            || node.attrs.contains("acp.model");
         if acp_backend {
             self.acp(node, workflow, &mut config);
         } else if sets_acp && is_prompt {
             self.diags.error(
                 "attractor.backend_options",
                 node.span.clone(),
-                "a prompt node cannot set acp.command or acp.config; prompt nodes are API-only",
+                "a prompt node cannot set acp.command, acp.config or acp.model; prompt nodes are \
+                 API-only",
             );
         } else if sets_acp
             && matches!(
@@ -433,7 +436,7 @@ impl Ctx<'_> {
                 Diagnostic::error(
                     "attractor.backend_options",
                     node.span.clone(),
-                    "an API node cannot set acp.command or acp.config",
+                    "an API node cannot set acp.command, acp.config or acp.model",
                 )
                 .with_hint("set `backend=\"acp\"` to run the node on an ACP agent"),
             );
@@ -485,8 +488,14 @@ impl Ctx<'_> {
     /// The ACP agent of a node on `backend="acp"`, from the node or the
     /// graph. Command and config are one choice: a node setting either
     /// inherits neither from the graph. Naming no agent is an error.
+    ///
+    /// `acp.model` is the model the agent must run the session on, as the
+    /// agent's `model` key. The node's own wins; the graph's applies only to
+    /// a node that runs the graph's agent, so a graph model meant for one
+    /// agent never reaches a node that names another.
     fn acp(&mut self, node: &NodeDecl, workflow: &Workflow, config: &mut Map<String, Value>) {
-        let agent = if node.attrs.contains("acp.command") || node.attrs.contains("acp.config") {
+        let own_agent = node.attrs.contains("acp.command") || node.attrs.contains("acp.config");
+        let agent = if own_agent {
             self.acp_agent(&node.attrs, &format!("node `{}`", node.id), &node.span)
         } else if workflow.attrs.contains("acp.command") || workflow.attrs.contains("acp.config") {
             // The graph's pair was diagnosed once, at the graph.
@@ -495,9 +504,35 @@ impl Ctx<'_> {
             lints::acp_requires_command(node, &mut self.diags);
             None
         };
-        if let Some(agent) = agent {
+        let model = if node.attrs.contains("acp.model") {
+            self.acp_model(&node.attrs, &format!("node `{}`", node.id), &node.span)
+        } else if own_agent {
+            None
+        } else {
+            self.acp_model(&workflow.attrs, "the graph", &node.span)
+        };
+        if let Some(mut agent) = agent {
+            if let (Some(model), Some(object)) = (model, agent.as_object_mut()) {
+                object.insert("model".into(), Value::String(model));
+            }
             config.insert("acp".into(), agent);
         }
+    }
+
+    /// `acp.model` from `attrs`: the model id (or name) the ACP agent must
+    /// run the session on. Empty is an error.
+    fn acp_model(&mut self, attrs: &Attrs, owner: &str, span: &Span) -> Option<String> {
+        let model = attrs.text("acp.model")?;
+        let model = model.trim();
+        if model.is_empty() {
+            self.diags.error(
+                "attractor.bad_acp_model",
+                attrs.span_of("acp.model", span),
+                format!("`acp.model` on {owner} is empty"),
+            );
+            return None;
+        }
+        Some(model.to_owned())
     }
 
     /// The ACP agent `attrs` name, as a step's `acp` value: `acp.command`, a

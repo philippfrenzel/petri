@@ -322,6 +322,195 @@ async fn the_session_model_is_recorded_as_the_first_acp_envelope() {
     );
 }
 
+/// A one-agent graph whose node pins `model` with `acp.model`.
+fn pinned_graph(agent: &Path, model: &str) -> Graph {
+    lower(&format!(
+        r#"digraph T {{
+        graph [goal="Greet", backend="acp", acp.command="python3 {}"]
+        start [shape=Mdiamond]
+        exit [shape=Msquare]
+        a [prompt="Write the file", acp.model="{model}", on_failure="exit"]
+        start -> a -> exit
+    }}"#,
+        agent.display()
+    ))
+}
+
+/// `acp.model` switches the session to the model it names before the first
+/// prompt: through the agent's `model` configuration option, matched by its
+/// display name here, and the recorded session model is the one the agent
+/// reported after the switch.
+#[tokio::test]
+async fn acp_model_switches_the_session_through_its_model_option() {
+    let dir = RunDir::new("acp-model-pin");
+    let agent = scripted_agent(&dir);
+    let record = dir.path().join("set-model.json");
+    let graph = with_env(pinned_graph(&agent, "Other"), &[
+        ("ACP_MODE", "tools"),
+        ("ACP_MODEL", "scripted-1"),
+        ("ACP_SET_MODEL_RECORD", record.to_str().expect("utf-8")),
+    ]);
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    let switch: Value =
+        serde_json::from_str(&fs::read_to_string(&record).expect("the switch was recorded"))
+            .expect("json");
+    assert_eq!(
+        switch,
+        json!({
+            "method": "session/set_config_option",
+            "params": { "sessionId": "sess-1", "configId": "model", "type": "id", "value": "other" },
+        })
+    );
+    let envelopes = envelopes(&report);
+    let first = envelopes.first().expect("envelopes");
+    assert_eq!(subject(first), "session/new");
+    assert_eq!(
+        first["event"]["result"]["configOptions"][0],
+        json!({ "id": "model", "name": "Model", "category": "model",
+                "currentValue": "other", "currentName": "Other" })
+    );
+    assert!(
+        log_lines(&report)
+            .iter()
+            .any(|line| line.contains("running the session on model `other` (acp.model)")),
+        "{:?}",
+        log_lines(&report)
+    );
+}
+
+/// A model the session already runs is not switched again.
+#[tokio::test]
+async fn acp_model_that_is_already_current_sends_no_switch() {
+    let dir = RunDir::new("acp-model-current");
+    let agent = scripted_agent(&dir);
+    let record = dir.path().join("set-model.json");
+    let graph = with_env(pinned_graph(&agent, "scripted-1"), &[
+        ("ACP_MODE", "tools"),
+        ("ACP_MODEL", "scripted-1"),
+        ("ACP_SET_MODEL_RECORD", record.to_str().expect("utf-8")),
+    ]);
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    assert!(!record.exists(), "no switch was sent");
+}
+
+/// An agent on the older, unstable model API (`models.availableModels`
+/// only) is switched with `session/set_model`.
+#[tokio::test]
+async fn acp_model_uses_set_model_on_the_older_model_api() {
+    let dir = RunDir::new("acp-model-legacy");
+    let agent = scripted_agent(&dir);
+    let record = dir.path().join("set-model.json");
+    let graph = with_env(pinned_graph(&agent, "other[high]"), &[
+        ("ACP_MODE", "tools"),
+        ("ACP_MODEL", "scripted-1"),
+        ("ACP_MODEL_LEGACY", "1"),
+        ("ACP_SET_MODEL_RECORD", record.to_str().expect("utf-8")),
+    ]);
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    let switch: Value =
+        serde_json::from_str(&fs::read_to_string(&record).expect("the switch was recorded"))
+            .expect("json");
+    assert_eq!(
+        switch,
+        json!({
+            "method": "session/set_model",
+            "params": { "sessionId": "sess-1", "modelId": "other[high]" },
+        })
+    );
+    let envelopes = envelopes(&report);
+    assert_eq!(
+        envelopes[0]["event"]["result"]["models"],
+        json!({ "currentModelId": "other[high]" })
+    );
+}
+
+/// A case of a model the agent cannot run: the run directory, `acp.model`,
+/// the scripted agent's environment and the failure reason.
+type Unavailable = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+    &'static str,
+);
+
+/// The stage fails, without a prompt and without asking for a retry, when
+/// the agent cannot run the pinned model: it does not offer it, offers no
+/// model selection at all, or refuses the switch. It never runs on its own
+/// default instead.
+#[tokio::test]
+async fn acp_model_the_agent_cannot_run_fails_the_stage() {
+    let cases: [Unavailable; 3] = [
+        (
+            "acp-model-unoffered",
+            "claude-fable-5-2",
+            &[("ACP_MODEL", "scripted-1")],
+            "the agent does not offer `claude-fable-5-2`; it offers `scripted-1` (Scripted \
+             scripted-1), `other` (Other)",
+        ),
+        (
+            "acp-model-unselectable",
+            "claude-fable-5-2",
+            &[],
+            "the agent offers no model selection, so `claude-fable-5-2` cannot be set",
+        ),
+        (
+            "acp-model-refused",
+            "other",
+            &[("ACP_MODEL", "scripted-1"), ("ACP_MODEL_REFUSE", "1")],
+            "the agent refused to switch to `other`: model switching is disabled",
+        ),
+    ];
+    for (name, model, env, reason) in cases {
+        let dir = RunDir::new(name);
+        let agent = scripted_agent(&dir);
+        let written = dir.path().join("hello.txt");
+        let mut pairs = vec![
+            ("ACP_MODE", "tools"),
+            ("ACP_WRITE_PATH", written.to_str().expect("utf-8")),
+        ];
+        pairs.extend_from_slice(env);
+        let graph = with_env(pinned_graph(&agent, model), &pairs);
+        let report = run(&dir, graph, MapSecrets::empty()).await;
+        assert_eq!(report.status, RunStatus::Failed, "{name}");
+        assert_eq!(
+            status_of(&report, "a").as_deref(),
+            Some("failure"),
+            "{name}"
+        );
+        let output = output_of(&report, "a");
+        assert_eq!(
+            output["failure_class"],
+            json!("acp_model_unavailable"),
+            "{name}: {output}"
+        );
+        assert!(
+            output["failure_reason"]
+                .as_str()
+                .is_some_and(|text| text.contains(reason)),
+            "{name}: {output}"
+        );
+        assert!(!written.exists(), "{name}: the agent never got a prompt");
+    }
+}
+
 /// An agent that refuses `session/new` with `auth_required` is
 /// authenticated with the API-key method it advertised (its key already in
 /// its environment from the run's secrets), and the session opens on the

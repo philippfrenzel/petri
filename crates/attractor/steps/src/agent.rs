@@ -214,6 +214,16 @@ impl AgentConfig {
         }
     }
 
+    /// The model the ACP agent must run the session on: the node's
+    /// `acp.model`, lowered as the agent's `model`.
+    fn acp_model(&self) -> Option<&str> {
+        self.acp
+            .as_ref()?
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|model| !model.trim().is_empty())
+    }
+
     fn contract(&self) -> Result<Contract, String> {
         Contract::from_config(self.output_schema.as_ref())
     }

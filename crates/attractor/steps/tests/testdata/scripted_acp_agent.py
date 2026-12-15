@@ -27,7 +27,13 @@
 # `ACP_MODEL`, when set, is the model the session reports: `initialize`
 # names the agent and `session/new` answers with `models.currentModelId`
 # and the `model` and `thought_level` configuration options, as Codex and
-# Antigravity do.
+# Antigravity do. The `model` option offers `ACP_MODEL` and `other`
+# ("Other"); `session/set_config_option` switches it and answers with the
+# options again. With `ACP_MODEL_LEGACY` set, `session/new` answers with the
+# older model API alone (`models`, offering `ACP_MODEL[high]` and
+# `other[high]`), switched by `session/set_model`. With `ACP_MODEL_REFUSE`
+# set, either switch is refused. `ACP_SET_MODEL_RECORD` records the method
+# and params of the switch, as JSON.
 import json
 import os
 import sys
@@ -170,6 +176,20 @@ def tools_turn(message):
     })
 
 
+def config_options(current):
+    model = os.environ.get("ACP_MODEL")
+    return [
+        {"id": "model", "name": "Model", "category": "model", "type": "select",
+         "currentValue": current,
+         "options": [{"value": model, "name": "Scripted " + model},
+                     {"value": "other", "name": "Other"}]},
+        {"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
+         "currentValue": "high", "options": [{"value": "high", "name": "High"}]},
+        {"id": "mode", "name": "Mode", "category": "mode", "type": "select",
+         "currentValue": "agent", "options": []},
+    ]
+
+
 def plain_turn(message):
     for text in ["hello ", "from acp"]:
         text_chunk("agent_message_chunk", text)
@@ -223,17 +243,26 @@ for line in sys.stdin:
                 "currentModelId": model + "[high]",
                 "availableModels": [{"modelId": model + "[high]", "name": model}],
             }
-            result["configOptions"] = [
-                {"id": "model", "name": "Model", "category": "model", "type": "select",
-                 "currentValue": model,
-                 "options": [{"value": model, "name": "Scripted " + model},
-                             {"value": "other", "name": "Other"}]},
-                {"id": "effort", "name": "Effort", "category": "thought_level", "type": "select",
-                 "currentValue": "high", "options": [{"value": "high", "name": "High"}]},
-                {"id": "mode", "name": "Mode", "category": "mode", "type": "select",
-                 "currentValue": "agent", "options": []},
-            ]
+            if os.environ.get("ACP_MODEL_LEGACY"):
+                result["models"]["availableModels"].append(
+                    {"modelId": "other[high]", "name": "Other"})
+            else:
+                result["configOptions"] = config_options(model)
         respond(message, result)
+    elif method in ("session/set_config_option", "session/set_model"):
+        record("ACP_SET_MODEL_RECORD", json.dumps(
+            {"method": method, "params": message.get("params", {})}, separators=(",", ":")))
+        if os.environ.get("ACP_MODEL_REFUSE"):
+            send({
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "error": {"code": -32602, "message": "model switching is disabled"},
+            })
+            continue
+        if method == "session/set_model":
+            respond(message, {})
+        else:
+            respond(message, {"configOptions": config_options(message["params"]["value"])})
     elif method == "session/prompt":
         if mode == "tools":
             tools_turn(message)

@@ -2180,6 +2180,62 @@ fn acp_nodes_inherit_or_replace_graph_agents_as_a_pair() {
     }
 }
 
+/// `acp.model` rides on the node's agent as its `model`: the node's own
+/// wins, and the graph's reaches only the nodes that run the graph's agent,
+/// never a node that names another one.
+#[test]
+fn acp_model_pins_the_model_on_the_agent_that_runs_the_node() {
+    let graph = lower_ok(&dot(r#"
+        graph [backend="acp", acp.command="claude-agent-acp", acp.model="claude-opus-5-5"]
+        inherits [prompt="work"]
+        pinned [prompt="work", acp.model="claude-fable-5-2"]
+        other [prompt="work", acp.command="codex-acp"]
+        other_pinned [prompt="work", acp.command="codex-acp", acp.model="gpt-6.2-sol"]
+        start -> inherits -> pinned -> other -> other_pinned -> exit
+    "#));
+    assert_eq!(
+        node(&graph, "inherits").step.config["acp"],
+        json!({"command": "claude-agent-acp", "model": "claude-opus-5-5"})
+    );
+    assert_eq!(
+        node(&graph, "pinned").step.config["acp"],
+        json!({"command": "claude-agent-acp", "model": "claude-fable-5-2"})
+    );
+    assert_eq!(
+        node(&graph, "other").step.config["acp"],
+        json!({"command": "codex-acp"})
+    );
+    assert_eq!(
+        node(&graph, "other_pinned").step.config["acp"],
+        json!({"command": "codex-acp", "model": "gpt-6.2-sol"})
+    );
+}
+
+/// An empty `acp.model` is refused, and so is one on a node that does not
+/// run on an ACP agent.
+#[test]
+fn acp_model_is_refused_empty_or_off_the_acp_backend() {
+    let d = diagnostic_with(
+        &dot(r#"
+        a [prompt="x", backend="acp", acp.command="agent", acp.model=" "]
+        start -> a -> exit
+    "#),
+        "attractor.bad_acp_model",
+    )
+    .expect("refused");
+    assert!(d.is_error());
+    let d = diagnostic_with(
+        &dot(r#"
+        a [prompt="x", acp.model="m"]
+        start -> a -> exit
+    "#),
+        "attractor.backend_options",
+    )
+    .expect("refused");
+    assert!(d.is_error());
+    assert!(d.message.contains("acp.model"), "{d:?}");
+}
+
 #[test]
 fn acp_node_defaults_are_replaced_as_a_pair() {
     for (defaults, node_attrs, expected) in [

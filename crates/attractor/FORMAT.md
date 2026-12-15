@@ -471,7 +471,17 @@ the coordinator registers `attractor_steps::workflow::ChildInvoker`.
   `backend="acp"` starts
   the Agent Client Protocol command from `acp.command` / `acp.config` (node,
   graph, then `PETRI_ACP_COMMAND`). The ACP command owns model selection;
-  model settings are observer metadata. What a real product needs, and what
+  model settings are observer metadata. `acp.model` pins the model the
+  session runs: the node's own, else the graph's when the node runs the
+  graph's agent (a node that names its own `acp.command` or `acp.config`
+  never takes the graph's). After `session/new` the client sets the agent's
+  `model` configuration option with `session/set_config_option` (an agent on
+  the older model API, `models.availableModels`, gets `session/set_model`),
+  matching a choice's value or model id exactly, else its display name
+  ignoring case. An agent that offers no model selection, does not offer the
+  model, or refuses the switch fails the node with class
+  `acp_model_unavailable` before the first prompt, and is not retried; it
+  never runs on its own default instead. What a real product needs, and what
   the client gives it, is under "ACP products" below. `provider` (or `default_provider`) qualifies the
   model selector, and `reasoning_effort` configures the actual model request.
   The node's backend overrides the graph's backend; model stylesheets can also
@@ -1480,7 +1490,8 @@ call to the prompt that compacted, so these two are a breakdown of
 | `acp.command` and `acp.config` both set on a node or on the graph | `attractor.acp_both` |
 | an `acp.command` that is empty or has unbalanced quotes | `attractor.bad_acp_command` |
 | an `acp.config` that is not a JSON object with a non-empty `command` | `attractor.bad_acp_config` |
-| `acp.command` or `acp.config` on a prompt node, or on an agent that runs on the API | `attractor.backend_options` |
+| an empty `acp.model` | `attractor.bad_acp_model` |
+| `acp.command`, `acp.config` or `acp.model` on a prompt node, or on an agent that runs on the API | `attractor.backend_options` |
 | an agent on `backend="acp"` that sets `model`, `provider`, `reasoning_effort`, `max_tokens` or `speed` itself (a stylesheet's value does not count) | `attractor.acp_api_only_attributes` |
 | with a model client at `Runtime::check`: a model, provider, or chain entry the catalog cannot resolve (see "Model resolution at admission") | `attractor.model.unknown` |
 | with a model client at `Runtime::check`: a `[run.model.fallbacks]` table that is malformed or keyed by a provider | `attractor.model.fallbacks` |
