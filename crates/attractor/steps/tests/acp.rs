@@ -384,6 +384,45 @@ async fn acp_model_switches_the_session_through_its_model_option() {
     );
 }
 
+/// A model the agent does not list by that name is sent as written, for the
+/// agent to resolve (as Claude Code's adapter maps `claude-fable-5-2` onto
+/// its `fable` row), and the run records the row the agent switched to.
+#[tokio::test]
+async fn acp_model_the_agent_resolves_itself_is_sent_as_written() {
+    let dir = RunDir::new("acp-model-resolved");
+    let agent = scripted_agent(&dir);
+    let record = dir.path().join("set-model.json");
+    let graph = with_env(pinned_graph(&agent, "claude-other-1"), &[
+        ("ACP_MODE", "tools"),
+        ("ACP_MODEL", "scripted-1"),
+        ("ACP_MODEL_ALIAS", "claude-other-1=other"),
+        ("ACP_SET_MODEL_RECORD", record.to_str().expect("utf-8")),
+    ]);
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    let switch: Value =
+        serde_json::from_str(&fs::read_to_string(&record).expect("the switch was recorded"))
+            .expect("json");
+    assert_eq!(switch["params"]["value"], json!("claude-other-1"));
+    let envelopes = envelopes(&report);
+    assert_eq!(
+        envelopes[0]["event"]["result"]["configOptions"][0]["currentValue"],
+        json!("other")
+    );
+    assert!(
+        log_lines(&report)
+            .iter()
+            .any(|line| line.contains("running the session on model `other` (acp.model)")),
+        "{:?}",
+        log_lines(&report)
+    );
+}
+
 /// A model the session already runs is not switched again.
 #[tokio::test]
 async fn acp_model_that_is_already_current_sends_no_switch() {
@@ -452,8 +491,9 @@ type Unavailable = (
 );
 
 /// The stage fails, without a prompt and without asking for a retry, when
-/// the agent cannot run the pinned model: it does not offer it, offers no
-/// model selection at all, or refuses the switch. It never runs on its own
+/// the agent cannot run the pinned model: it refuses a model it does not
+/// list (sent as written, for the agent to resolve), offers no model
+/// selection at all, or refuses the switch. It never runs on its own
 /// default instead.
 #[tokio::test]
 async fn acp_model_the_agent_cannot_run_fails_the_stage() {
@@ -462,8 +502,9 @@ async fn acp_model_the_agent_cannot_run_fails_the_stage() {
             "acp-model-unoffered",
             "claude-fable-5-2",
             &[("ACP_MODEL", "scripted-1")],
-            "the agent does not offer `claude-fable-5-2`; it offers `scripted-1` (Scripted \
-             scripted-1), `other` (Other)",
+            "the agent refused to switch to `claude-fable-5-2` (Invalid value for config option \
+             model: claude-fable-5-2); it offers `scripted-1` (Scripted scripted-1), `other` \
+             (Other)",
         ),
         (
             "acp-model-unselectable",
@@ -475,7 +516,8 @@ async fn acp_model_the_agent_cannot_run_fails_the_stage() {
             "acp-model-refused",
             "other",
             &[("ACP_MODEL", "scripted-1"), ("ACP_MODEL_REFUSE", "1")],
-            "the agent refused to switch to `other`: model switching is disabled",
+            "the agent refused to switch to `other` (Invalid value for config option model: \
+             other); it offers `scripted-1` (Scripted scripted-1), `other` (Other)",
         ),
     ];
     for (name, model, env, reason) in cases {

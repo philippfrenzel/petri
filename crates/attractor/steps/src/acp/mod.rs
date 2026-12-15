@@ -727,11 +727,15 @@ impl Client {
     /// The agent's `model` configuration option is set with
     /// `session/set_config_option`; an agent that still speaks the older,
     /// unstable model API (`models.availableModels`) is switched with
-    /// `session/set_model`. `wanted` matches a choice's value (or model id)
-    /// exactly, else its display name ignoring case. An agent that offers no
-    /// model selection, does not offer `wanted`, or rejects the switch fails
-    /// with [`AcpError::ModelUnavailable`] naming what it does offer: a stage
-    /// pinned to a model never silently runs on another.
+    /// `session/set_model`. A choice whose value (or model id) is `wanted`,
+    /// else whose display name is `wanted` ignoring case, is sent as that
+    /// value, and not at all when the session already runs it. Any other
+    /// `wanted` is sent as written, for the agent to resolve: Claude Code's
+    /// adapter lists family aliases (`fable`, `opus`) and maps a full model id
+    /// such as `claude-fable-5-2` onto the alias row of that version. An agent
+    /// that offers no model selection, or refuses the switch, fails with
+    /// [`AcpError::ModelUnavailable`] naming what it offers: a stage pinned to
+    /// a model never silently runs on another.
     async fn select_model(
         &mut self,
         session: &str,
@@ -740,36 +744,47 @@ impl Client {
         scratch: &mut Turn,
     ) -> Result<(), AcpError> {
         if let Some(option) = model_option(result) {
-            let config_id = option.get("id").and_then(Value::as_str).unwrap_or("model");
-            let config_id = config_id.to_owned();
+            let config_id = option
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("model")
+                .to_owned();
             let choices = select_choices(&option);
-            let Some(value) = pick_choice(&choices, wanted, "value") else {
-                return Err(AcpError::ModelUnavailable(unoffered(
-                    wanted, &choices, "value",
-                )));
-            };
-            if option.get("currentValue").and_then(Value::as_str) != Some(value.as_str()) {
-                let id = self
-                    .request(
-                        "session/set_config_option",
-                        json!({
-                            "sessionId": session,
-                            "configId": config_id,
-                            "type": "id",
-                            "value": value,
-                        }),
-                    )
-                    .await?;
-                let answer = self
-                    .response(id, "session/set_config_option", scratch)
-                    .await
-                    .map_err(|error| refused(&value, error))?;
-                match answer.get("configOptions") {
-                    Some(options @ Value::Array(_)) => result["configOptions"] = options.clone(),
-                    _ => set_current_value(result, &config_id, &value),
-                }
+            let current = option.get("currentValue").and_then(Value::as_str);
+            let picked = pick_choice(&choices, wanted, "value");
+            if picked.is_some() && picked.as_deref() == current {
+                self.log_model(current.unwrap_or(wanted)).await;
+                return Ok(());
             }
-            self.log_model(&value).await;
+            let value = picked.unwrap_or_else(|| wanted.to_owned());
+            let id = self
+                .request(
+                    "session/set_config_option",
+                    json!({
+                        "sessionId": session,
+                        "configId": config_id,
+                        "type": "id",
+                        "value": value,
+                    }),
+                )
+                .await?;
+            let answer = self
+                .response(id, "session/set_config_option", scratch)
+                .await
+                .map_err(|error| refused(&value, error, &choices, "value"))?;
+            match answer.get("configOptions") {
+                Some(options @ Value::Array(_)) => result["configOptions"] = options.clone(),
+                _ => set_current_value(result, &config_id, &value),
+            }
+            let running = model_option(result)
+                .and_then(|option| {
+                    option
+                        .get("currentValue")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or(value);
+            self.log_model(&running).await;
             return Ok(());
         }
         let available: Vec<Value> = result
@@ -782,30 +797,28 @@ impl Client {
                 "the agent offers no model selection, so `{wanted}` cannot be set"
             )));
         }
-        let Some(model_id) = pick_choice(&available, wanted, "modelId") else {
-            return Err(AcpError::ModelUnavailable(unoffered(
-                wanted, &available, "modelId",
-            )));
-        };
-        if result
+        let current = result
             .pointer("/models/currentModelId")
-            .and_then(Value::as_str)
-            != Some(model_id.as_str())
-        {
-            let id = self
-                .request(
-                    "session/set_model",
-                    json!({
-                        "sessionId": session,
-                        "modelId": model_id,
-                    }),
-                )
-                .await?;
-            self.response(id, "session/set_model", scratch)
-                .await
-                .map_err(|error| refused(&model_id, error))?;
-            result["models"]["currentModelId"] = json!(model_id);
+            .and_then(Value::as_str);
+        let picked = pick_choice(&available, wanted, "modelId");
+        if picked.is_some() && picked.as_deref() == current {
+            self.log_model(current.unwrap_or(wanted)).await;
+            return Ok(());
         }
+        let model_id = picked.unwrap_or_else(|| wanted.to_owned());
+        let id = self
+            .request(
+                "session/set_model",
+                json!({
+                    "sessionId": session,
+                    "modelId": model_id,
+                }),
+            )
+            .await?;
+        self.response(id, "session/set_model", scratch)
+            .await
+            .map_err(|error| refused(&model_id, error, &available, "modelId"))?;
+        result["models"]["currentModelId"] = json!(model_id);
         self.log_model(&model_id).await;
         Ok(())
     }
@@ -1041,8 +1054,9 @@ fn pick_choice(choices: &[Value], wanted: &str, key: &str) -> Option<String> {
         })
 }
 
-/// Why `wanted` cannot be set: the choices the agent offers instead.
-fn unoffered(wanted: &str, choices: &[Value], key: &str) -> String {
+/// The choices the agent offers, by `key` (`value` or `modelId`) and display
+/// name, for an error that says what to pin instead.
+fn offered(choices: &[Value], key: &str) -> String {
     let offered: Vec<String> = choices
         .iter()
         .filter_map(|choice| {
@@ -1054,21 +1068,20 @@ fn unoffered(wanted: &str, choices: &[Value], key: &str) -> String {
         })
         .collect();
     if offered.is_empty() {
-        format!("the agent offers no models to choose from, so `{wanted}` cannot be set")
+        "it lists no models".to_owned()
     } else {
-        format!(
-            "the agent does not offer `{wanted}`; it offers {}",
-            offered.join(", ")
-        )
+        format!("it offers {}", offered.join(", "))
     }
 }
 
-/// A switch the agent refused, as the reason the model is unavailable; a
-/// process that died or a cancelled stage stays what it is.
-fn refused(model: &str, error: AcpError) -> AcpError {
+/// A switch the agent refused, as the reason the model is unavailable, with
+/// the choices it offers; a process that died or a cancelled stage stays
+/// what it is.
+fn refused(model: &str, error: AcpError, choices: &[Value], key: &str) -> AcpError {
     match error {
         AcpError::Rejected { message, .. } => AcpError::ModelUnavailable(format!(
-            "the agent refused to switch to `{model}`: {message}"
+            "the agent refused to switch to `{model}` ({message}); {}",
+            offered(choices, key)
         )),
         other => other,
     }

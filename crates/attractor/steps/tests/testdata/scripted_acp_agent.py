@@ -32,7 +32,9 @@
 # options again. With `ACP_MODEL_LEGACY` set, `session/new` answers with the
 # older model API alone (`models`, offering `ACP_MODEL[high]` and
 # `other[high]`), switched by `session/set_model`. With `ACP_MODEL_REFUSE`
-# set, either switch is refused. `ACP_SET_MODEL_RECORD` records the method
+# set, either switch is refused; so is a model the agent does not offer.
+# `ACP_MODEL_ALIAS=name=value` resolves `name` to the offered `value`, as
+# Claude Code's adapter resolves a full model id onto an alias row. `ACP_SET_MODEL_RECORD` records the method
 # and params of the switch, as JSON.
 import json
 import os
@@ -252,17 +254,24 @@ for line in sys.stdin:
     elif method in ("session/set_config_option", "session/set_model"):
         record("ACP_SET_MODEL_RECORD", json.dumps(
             {"method": method, "params": message.get("params", {})}, separators=(",", ":")))
-        if os.environ.get("ACP_MODEL_REFUSE"):
+        params = message.get("params", {})
+        offered = [model + "[high]", "other[high]"] if method == "session/set_model" else [model, "other"]
+        requested = params.get("modelId") if method == "session/set_model" else params.get("value")
+        alias, _, target = os.environ.get("ACP_MODEL_ALIAS", "").partition("=")
+        if alias and requested == alias:
+            requested = target
+        if os.environ.get("ACP_MODEL_REFUSE") or requested not in offered:
             send({
                 "jsonrpc": "2.0",
                 "id": message["id"],
-                "error": {"code": -32602, "message": "model switching is disabled"},
+                "error": {"code": -32602, "message": "Invalid value for config option model: "
+                          + str(requested)},
             })
             continue
         if method == "session/set_model":
             respond(message, {})
         else:
-            respond(message, {"configOptions": config_options(message["params"]["value"])})
+            respond(message, {"configOptions": config_options(requested)})
     elif method == "session/prompt":
         if mode == "tools":
             tools_turn(message)

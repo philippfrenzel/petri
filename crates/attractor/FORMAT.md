@@ -478,8 +478,10 @@ the coordinator registers `attractor_steps::workflow::ChildInvoker`.
   `model` configuration option with `session/set_config_option` (an agent on
   the older model API, `models.availableModels`, gets `session/set_model`),
   matching a choice's value or model id exactly, else its display name
-  ignoring case. An agent that offers no model selection, does not offer the
-  model, or refuses the switch fails the node with class
+  ignoring case; any other model is sent as written for the agent to resolve
+  (Claude Code's adapter lists family aliases such as `fable` and maps
+  `claude-fable-5-2` onto that row). An agent that offers no model
+  selection, or refuses the switch, fails the node with class
   `acp_model_unavailable` before the first prompt, and is not retried; it
   never runs on its own default instead. What a real product needs, and what
   the client gives it, is under "ACP products" below. `provider` (or `default_provider`) qualifies the
