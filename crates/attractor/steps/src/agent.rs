@@ -40,7 +40,7 @@ use serde_json::json;
 use smol_str::SmolStr;
 use steps::{Step, StepCtx};
 
-use crate::acp::{AgentCommand, EnvValue};
+use crate::acp::{AgentCommand, DEFAULT_IDLE_TIMEOUT, EnvValue};
 use crate::blobs::{self, OutputStore};
 use crate::compaction;
 use crate::contract::{Contract, Parsed, repair_message, validate};
@@ -222,6 +222,22 @@ impl AgentConfig {
             .get("model")
             .and_then(Value::as_str)
             .filter(|model| !model.trim().is_empty())
+    }
+
+    /// The ACP idle watchdog's budget: the node's `acp.idle_timeout`,
+    /// lowered as the agent's `idle_timeout_ms`, else
+    /// [`DEFAULT_IDLE_TIMEOUT`]. Zero turns the watchdog off.
+    fn acp_idle_timeout(&self) -> Option<Duration> {
+        let configured = self
+            .acp
+            .as_ref()
+            .and_then(|acp| acp.get("idle_timeout_ms"))
+            .and_then(Value::as_u64);
+        match configured {
+            Some(0) => None,
+            Some(ms) => Some(Duration::from_millis(ms)),
+            None => Some(DEFAULT_IDLE_TIMEOUT),
+        }
     }
 
     fn contract(&self) -> Result<Contract, String> {

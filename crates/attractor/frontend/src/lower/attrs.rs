@@ -104,6 +104,7 @@ pub(super) const GRAPH: &[&str] = &[
     "acp.command",
     "acp.config",
     "acp.model",
+    "acp.idle_timeout",
     "stall_timeout",
     "loop_restart_signature_limit",
 ];
@@ -149,6 +150,7 @@ pub(super) const NODE: &[&str] = &[
     "acp.command",
     "acp.config",
     "acp.model",
+    "acp.idle_timeout",
     "selection",
     "class",
     "question_type",

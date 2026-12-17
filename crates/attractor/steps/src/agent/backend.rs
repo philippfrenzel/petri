@@ -219,6 +219,7 @@ impl Session {
                     client.terminate(ctx.env.grace()).await;
                     return Err(error.into());
                 }
+                client.set_idle_timeout(config.acp_idle_timeout());
                 Ok(Self::Acp(Box::new(client)))
             }
         }

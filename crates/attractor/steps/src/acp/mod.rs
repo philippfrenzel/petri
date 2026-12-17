@@ -50,6 +50,21 @@
 //! through the run's secrets); no secret it does not name. The session's
 //! `cwd` is the scope's workspace.
 //!
+//! A turn that goes quiet is ended by an idle watchdog: when the agent sends
+//! nothing for the idle timeout ([`DEFAULT_IDLE_TIMEOUT`], the node's
+//! `acp.idle_timeout`) while none of the turn's tool calls is still running,
+//! the client logs it and sends `session/cancel`. A turn that already
+//! produced answer text keeps it: the agent finished and only failed to
+//! answer `session/prompt` (an adapter holding the turn open for background
+//! work whose end it lost, as `claude-agent-acp` can), so the stage
+//! completes with that text, after the cancellation's answer or, failing
+//! that within the grace period, with the process stopped. A turn with no
+//! text fails with [`AcpError::Idle`], which asks for a retry. A tool call
+//! reported running (`pending` or `in_progress`) parks the watchdog, since
+//! a long build or test run is silent too; the run's stall watchdog still
+//! bounds a call whose end is never reported. The clock is monotonic and
+//! stops while the host sleeps, so a suspended laptop does not trip it.
+//!
 //! A host's interrupt (`Interrupt` under `$interrupt`) is `session/cancel`
 //! without ending the process: the agent answers the prompt in flight with
 //! stop reason `cancelled`, the client reports [`INTERRUPTED_EVENT`], and the
@@ -61,7 +76,8 @@
 mod command;
 mod hooks;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -95,6 +111,12 @@ pub const BACKEND: &str = "acp";
 /// `session/request_permission` with the answer Petri gave.
 pub const ENVELOPE_KIND: &str = "acp";
 
+/// How long a turn may stay silent, with no tool call running, before the
+/// idle watchdog ends it, when the node sets no `acp.idle_timeout`. Below
+/// the run's default stall timeout (30 minutes), so a quiet turn is ended
+/// as a stage before the whole run is cancelled.
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 /// The JSON-RPC error code ACP reserves for `auth_required`.
 const AUTH_REQUIRED: i64 = -32000;
 
@@ -115,6 +137,12 @@ pub enum AcpError {
     StopReason(String),
     #[error("the agent cannot run the session on `acp.model`: {0}")]
     ModelUnavailable(String),
+    #[error(
+        "the agent sent nothing for {}s while no tool call was running and gave no answer \
+         (acp.idle_timeout)",
+        .0.as_secs()
+    )]
+    Idle(Duration),
     #[error("cancelled")]
     Cancelled,
 }
@@ -162,6 +190,11 @@ pub struct Client {
     cost:         Option<Cost>,
     /// The last context window report: tokens used, window size.
     context:      Option<(u64, u64)>,
+    /// The tool calls of the current turn reported running and not yet
+    /// finished, by id. While any is, the idle watchdog is parked.
+    running:      BTreeSet<String>,
+    /// The idle watchdog's budget; `None` turns it off.
+    idle_timeout: Option<Duration>,
 }
 
 /// What arrived from the agent, sorted by JSON-RPC shape.
@@ -219,7 +252,15 @@ impl Client {
             usage: Usage::default(),
             cost: None,
             context: None,
+            running: BTreeSet::new(),
+            idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
         })
+    }
+
+    /// Set the idle watchdog's budget (the node's `acp.idle_timeout`);
+    /// `None` turns the watchdog off.
+    pub fn set_idle_timeout(&mut self, idle_timeout: Option<Duration>) {
+        self.idle_timeout = idle_timeout;
     }
 
     /// Bind the tool hooks this node configured. Warns about what each
@@ -523,7 +564,10 @@ impl Client {
                     turn.text.push_str(text);
                 }
             }
-            "tool_call" | "tool_call_update" => self.on_tool_call(&update).await,
+            "tool_call" | "tool_call_update" => {
+                self.track_running(kind, &update);
+                self.on_tool_call(&update).await;
+            }
             "usage_update" => self.on_usage_update(&update),
             _ => {}
         }
@@ -535,6 +579,27 @@ impl Client {
         event.insert("method".into(), json!(method));
         event.insert("update".into(), update);
         self.record(tool_call_id.as_deref(), event).await;
+    }
+
+    /// Keep the set of running tool calls: a call reported `pending` or
+    /// `in_progress` (a new `tool_call` with no status is pending) runs
+    /// until an update reports it `completed` or `failed`.
+    fn track_running(&mut self, kind: &str, update: &Value) {
+        let Some(id) = update.get("toolCallId").and_then(Value::as_str) else {
+            return;
+        };
+        match update.get("status").and_then(Value::as_str) {
+            Some("completed" | "failed") => {
+                self.running.remove(id);
+            }
+            Some(_) => {
+                self.running.insert(id.to_owned());
+            }
+            None if kind == "tool_call" => {
+                self.running.insert(id.to_owned());
+            }
+            None => {}
+        }
     }
 
     /// A `tool_call` or `tool_call_update`: remember the call, warn when it
@@ -863,9 +928,27 @@ impl Client {
             // Whether the host interrupted this prompt: its `cancelled` stop
             // reason is then the interrupt landing, not a cancellation.
             let mut interrupted = false;
+            // A call left running by an earlier prompt does not park this one.
+            self.running.clear();
+            // When the idle watchdog ended this prompt (answer text in hand,
+            // `session/cancel` sent): the deadline for the agent's answer.
+            let mut idle_ended: Option<time::Instant> = None;
             let stop_reason = loop {
+                let idle = match idle_ended {
+                    Some(deadline) => Some(deadline),
+                    None if interrupted || !self.running.is_empty() => None,
+                    None => self.idle_timeout.map(|idle| time::Instant::now() + idle),
+                };
                 tokio::select! {
-                    message = self.receive() => match message? {
+                    message = self.receive() => match message {
+                        // The agent went away after the idle watchdog ended
+                        // the turn: its answer text stands.
+                        Err(_) if idle_ended.is_some() => {
+                            self.terminate(grace).await;
+                            return Ok(turn);
+                        }
+                        Err(error) => return Err(error),
+                        Ok(message) => match message {
                         Incoming::Response { id: got, result, error } if got == json!(id) => {
                             if let Some(error) = error {
                                 return Err(rejected("session/prompt", &error));
@@ -881,6 +964,7 @@ impl Client {
                         Incoming::Response { .. } => {}
                         Incoming::Notification { method, params } => self.on_notification(&method, params, &mut turn).await,
                         Incoming::Request { id, method, params } => self.on_request(id, &method, &params).await?,
+                        },
                     },
                     ctl = control.recv() => {
                         if let Some(Control::Deliver(value)) = ctl {
@@ -900,8 +984,31 @@ impl Client {
                             return Err(AcpError::Cancelled);
                         }
                     }
+                    () = idle_sleep(idle) => {
+                        if idle_ended.is_some() {
+                            // The agent did not answer the cancellation
+                            // either: stop it, the turn's text stands.
+                            self.terminate(grace).await;
+                            return Ok(turn);
+                        }
+                        let budget = self.idle_timeout.unwrap_or_default();
+                        let answered = !turn.text.trim().is_empty();
+                        self.log_idle(budget, answered).await;
+                        if !answered {
+                            self.cancel(&session, grace).await;
+                            return Err(AcpError::Idle(budget));
+                        }
+                        self.notify("session/cancel", json!({ "sessionId": session })).await?;
+                        idle_ended = Some(time::Instant::now() + grace);
+                    }
                 }
             };
+            if idle_ended.is_some() {
+                // Whatever the agent answered the cancellation with, the
+                // turn's answer is the text it already sent; steering still
+                // queued goes to the session as its next prompts.
+                continue;
+            }
             match stop_reason.as_str() {
                 "end_turn" | "refusal" => {}
                 "cancelled" if interrupted => {
@@ -962,6 +1069,27 @@ impl Client {
         self.terminate(grace).await;
     }
 
+    /// Say on the step's log that the idle watchdog ended the turn, and
+    /// whether the turn's answer stands.
+    async fn log_idle(&mut self, budget: Duration, answered: bool) {
+        let outcome = if answered {
+            "the answer it already sent stands; cancelling the turn"
+        } else {
+            "it sent no answer; cancelling the turn for a retry"
+        };
+        let _ = self
+            .logs
+            .send(StepEvent::Log {
+                stream: LogStream::Stderr,
+                line:   format!(
+                    "acp idle timeout: the agent sent nothing for {}s while no tool call was \
+                     running (acp.idle_timeout); {outcome}",
+                    budget.as_secs()
+                ),
+            })
+            .await;
+    }
+
     /// Stop the process: TERM, grace, KILL. Idempotent once it has exited.
     pub async fn terminate(&mut self, grace: Duration) {
         if self.exited {
@@ -973,6 +1101,14 @@ impl Client {
             let _ = self.handle.wait().await;
         }
         self.exited = true;
+    }
+}
+
+/// Sleep until `deadline`, or forever when there is none.
+async fn idle_sleep(deadline: Option<time::Instant>) {
+    match deadline {
+        Some(deadline) => time::sleep_until(deadline).await,
+        None => future::pending().await,
     }
 }
 
