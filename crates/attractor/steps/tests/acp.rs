@@ -728,3 +728,148 @@ async fn workflow_secrets_reach_command_and_config_acp_agents_with_explicit_over
         assert!(!format!("{logs:?}").contains("secret-value"));
     }
 }
+
+/// A one-agent graph on the ACP backend with `acp.idle_timeout` on the
+/// graph.
+fn idle_graph(agent: &Path, idle: &str) -> Graph {
+    lower(&format!(
+        r#"digraph T {{
+        graph [goal="Greet", backend="acp", acp.command="python3 {}", acp.idle_timeout="{idle}"]
+        start [shape=Mdiamond]
+        exit [shape=Msquare]
+        a [prompt="Write the file", max_retries=0]
+        start -> a -> exit
+    }}"#,
+        agent.display()
+    ))
+}
+
+fn idle_logged(report: &ExecutionReport) -> bool {
+    log_lines(report)
+        .iter()
+        .any(|line| line.starts_with("acp idle timeout:"))
+}
+
+/// An agent that sent its answer but holds `session/prompt` open (an
+/// adapter waiting on background work it lost track of) is cancelled by
+/// the idle watchdog, and the stage completes with the answer.
+#[tokio::test]
+async fn an_answered_turn_the_agent_holds_open_completes_after_the_idle_timeout() {
+    let dir = RunDir::new("acp-idle-held");
+    let agent = scripted_agent(&dir);
+    let cancel = dir.path().join("cancel.txt");
+    let graph = with_env(idle_graph(&agent, "500ms"), &[
+        ("ACP_MODE", "hold"),
+        ("ACP_CANCEL_RECORD", cancel.to_str().expect("utf-8")),
+    ]);
+    let started = std::time::Instant::now();
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    assert_eq!(output_of(&report, "a")["text"], json!("done"));
+    assert_eq!(
+        fs::read_to_string(&cancel).ok().as_deref(),
+        Some("session/cancel"),
+        "the watchdog cancelled the held turn"
+    );
+    assert!(idle_logged(&report), "{:?}", log_lines(&report));
+}
+
+/// An agent that answers neither the prompt nor its cancellation is
+/// stopped after the grace period; the answer it sent still stands.
+#[tokio::test]
+async fn an_answered_turn_whose_cancellation_is_ignored_completes_once_stopped() {
+    let dir = RunDir::new("acp-idle-ignored");
+    let agent = scripted_agent(&dir);
+    let graph = with_env(idle_graph(&agent, "500ms"), &[
+        ("ACP_MODE", "hold"),
+        ("ACP_IGNORE_CANCEL", "1"),
+    ]);
+    let started = std::time::Instant::now();
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    assert_eq!(output_of(&report, "a")["text"], json!("done"));
+}
+
+/// A turn that goes quiet without any answer fails as a retryable stage.
+#[tokio::test]
+async fn a_silent_turn_without_an_answer_fails_for_a_retry() {
+    let dir = RunDir::new("acp-idle-silent");
+    let agent = scripted_agent(&dir);
+    let graph = with_env(idle_graph(&agent, "500ms"), &[("ACP_MODE", "silent")]);
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert_eq!(status_of(&report, "a").as_deref(), Some("failure"));
+    let output = output_of(&report, "a");
+    assert_eq!(
+        output["failure_class"],
+        json!("retry_requested"),
+        "{output}"
+    );
+    assert!(
+        output["failure_reason"]
+            .as_str()
+            .is_some_and(|text| text.contains("acp.idle_timeout")),
+        "{output}"
+    );
+}
+
+/// A tool call reported running parks the watchdog: a silent build or
+/// test run longer than the idle timeout is not a quiet turn.
+#[tokio::test]
+async fn a_running_tool_call_parks_the_idle_watchdog() {
+    let dir = RunDir::new("acp-idle-tool");
+    let agent = scripted_agent(&dir);
+    let graph = with_env(idle_graph(&agent, "300ms"), &[
+        ("ACP_MODE", "slow_tool"),
+        ("ACP_TOOL_SECONDS", "1.5"),
+    ]);
+    let report = run(&dir, graph, MapSecrets::empty()).await;
+    assert_eq!(
+        report.status,
+        RunStatus::Success,
+        "{:?}",
+        report.state.errors()
+    );
+    assert_eq!(output_of(&report, "a")["text"], json!("tested"));
+    assert!(!idle_logged(&report), "{:?}", log_lines(&report));
+}
+
+/// `acp.idle_timeout="0s"` turns the watchdog off; the node's own value wins
+/// over the graph's.
+#[test]
+fn acp_idle_timeout_lowers_onto_the_agent() {
+    let graph = lower(
+        r#"digraph T {
+        graph [goal="G", backend="acp", acp.command="agent", acp.idle_timeout="20m"]
+        start [shape=Mdiamond]
+        exit [shape=Msquare]
+        a [prompt="A"]
+        b [prompt="B", acp.idle_timeout="0s"]
+        start -> a -> b -> exit
+    }"#,
+    );
+    let idle = |name: &str| {
+        graph
+            .body
+            .nodes
+            .iter()
+            .find(|n| n.name == name)
+            .expect("node")
+            .step
+            .config["acp"]["idle_timeout_ms"]
+            .clone()
+    };
+    assert_eq!(idle("a"), json!(1_200_000));
+    assert_eq!(idle("b"), json!(0));
+}

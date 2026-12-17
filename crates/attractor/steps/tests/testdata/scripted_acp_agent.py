@@ -13,6 +13,15 @@
 #                    the call completes; rejected: the call fails), a `read`
 #                    tool call that never asks, a usage update, the answer
 #                    text, and a prompt response with usage.
+#   hold             the answer text and a usage update, then the prompt is
+#                    held open, as an adapter waiting on background work it
+#                    lost track of does: only `session/cancel` answers it,
+#                    with `cancelled` (with `ACP_IGNORE_CANCEL` set, never).
+#   silent           the prompt is held open with no answer text; a
+#                    cancellation is answered with `cancelled`.
+#   slow_tool        a tool call runs silently for `ACP_TOOL_SECONDS`
+#                    (default 1.5) before it completes and the turn ends
+#                    with its answer.
 #   auth             `session/new` is refused with `auth_required` until the
 #                    client authenticates with the advertised API-key
 #                    method; then a plain text turn.
@@ -178,6 +187,44 @@ def tools_turn(message):
     })
 
 
+def hold_turn(message, answer):
+    if answer:
+        text_chunk("agent_message_chunk", "done")
+        update({
+            "sessionUpdate": "usage_update",
+            "used": 900,
+            "size": 200000,
+            "cost": {"amount": 0.01, "currency": "USD"},
+        })
+    for line in sys.stdin:
+        held = json.loads(line)
+        if held.get("method") == "session/cancel":
+            record("ACP_CANCEL_RECORD", "session/cancel")
+            if not os.environ.get("ACP_IGNORE_CANCEL"):
+                respond(message, {"stopReason": "cancelled"})
+                return
+
+
+def slow_tool_turn(message):
+    import time
+    update({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call-slow",
+        "title": "Run the tests",
+        "kind": "execute",
+        "status": "in_progress",
+    })
+    time.sleep(float(os.environ.get("ACP_TOOL_SECONDS", "1.5")))
+    update({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call-slow",
+        "status": "completed",
+        "rawOutput": "ok",
+    })
+    text_chunk("agent_message_chunk", "tested")
+    respond(message, {"stopReason": "end_turn"})
+
+
 def config_options(current):
     model = os.environ.get("ACP_MODEL")
     return [
@@ -275,6 +322,12 @@ for line in sys.stdin:
     elif method == "session/prompt":
         if mode == "tools":
             tools_turn(message)
+        elif mode == "hold":
+            hold_turn(message, True)
+        elif mode == "silent":
+            hold_turn(message, False)
+        elif mode == "slow_tool":
+            slow_tool_turn(message)
         else:
             plain_turn(message)
         break

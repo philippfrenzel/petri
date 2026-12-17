@@ -414,15 +414,16 @@ impl Ctx<'_> {
         }
         let sets_acp = node.attrs.contains("acp.command")
             || node.attrs.contains("acp.config")
-            || node.attrs.contains("acp.model");
+            || node.attrs.contains("acp.model")
+            || node.attrs.contains("acp.idle_timeout");
         if acp_backend {
             self.acp(node, workflow, &mut config);
         } else if sets_acp && is_prompt {
             self.diags.error(
                 "attractor.backend_options",
                 node.span.clone(),
-                "a prompt node cannot set acp.command, acp.config or acp.model; prompt nodes are \
-                 API-only",
+                "a prompt node cannot set acp.command, acp.config, acp.model or acp.idle_timeout; \
+                 prompt nodes are API-only",
             );
         } else if sets_acp
             && matches!(
@@ -436,7 +437,7 @@ impl Ctx<'_> {
                 Diagnostic::error(
                     "attractor.backend_options",
                     node.span.clone(),
-                    "an API node cannot set acp.command, acp.config or acp.model",
+                    "an API node cannot set acp.command, acp.config, acp.model or acp.idle_timeout",
                 )
                 .with_hint("set `backend=\"acp\"` to run the node on an ACP agent"),
             );
@@ -493,6 +494,12 @@ impl Ctx<'_> {
     /// agent's `model` key. The node's own wins; the graph's applies only to
     /// a node that runs the graph's agent, so a graph model meant for one
     /// agent never reaches a node that names another.
+    ///
+    /// `acp.idle_timeout` is how long a turn may stay silent, with no tool
+    /// call running, before the step ends it (see the step's
+    /// `idle_timeout_ms`). The node's own wins over the graph's, whichever
+    /// agent the node runs: it bounds the protocol, not one agent. `0`
+    /// turns the watchdog off.
     fn acp(&mut self, node: &NodeDecl, workflow: &Workflow, config: &mut Map<String, Value>) {
         let own_agent = node.attrs.contains("acp.command") || node.attrs.contains("acp.config");
         let agent = if own_agent {
@@ -511,9 +518,19 @@ impl Ctx<'_> {
         } else {
             self.acp_model(&workflow.attrs, "the graph", &node.span)
         };
+        let idle_timeout = if node.attrs.contains("acp.idle_timeout") {
+            node.attrs.duration("acp.idle_timeout", &mut self.diags)
+        } else {
+            workflow.attrs.duration("acp.idle_timeout", &mut self.diags)
+        };
         if let Some(mut agent) = agent {
-            if let (Some(model), Some(object)) = (model, agent.as_object_mut()) {
-                object.insert("model".into(), Value::String(model));
+            if let Some(object) = agent.as_object_mut() {
+                if let Some(model) = model {
+                    object.insert("model".into(), Value::String(model));
+                }
+                if let Some(idle) = idle_timeout {
+                    object.insert("idle_timeout_ms".into(), duration_ms(idle));
+                }
             }
             config.insert("acp".into(), agent);
         }
